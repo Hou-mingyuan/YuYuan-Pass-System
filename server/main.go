@@ -2,10 +2,14 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/WangMi2022/mit-assets-admin/server/core"
+	"github.com/WangMi2022/mit-assets-admin/server/datascope"
 	"github.com/WangMi2022/mit-assets-admin/server/global"
 	"github.com/WangMi2022/mit-assets-admin/server/initialize"
 	systemService "github.com/WangMi2022/mit-assets-admin/server/service/system"
@@ -34,6 +38,16 @@ import (
 // @name                        x-token
 // @BasePath                    /
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "data-scope" {
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err := datascope.Run(ctx, os.Args[2:], os.Stdout)
+		cancel()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	// 初始化系统
 	initializeSystem()
 	// 运行服务器
@@ -59,11 +73,13 @@ func initializeSystem() {
 	initialize.SetupHandlers() // 注册全局函数
 	if global.MAA_DB != nil {
 		initialize.RegisterTables() // 初始化表
-		if err := systemService.CasbinServiceApp.EnsureCoreAdminPermissions(context.Background(), global.MAA_DB); err != nil {
-			global.MAA_LOG.Error("repair core administrator permissions failed", zap.Error(err))
-		}
-		if err := systemService.CasbinServiceApp.EnsureContactVerificationPermissions(context.Background(), global.MAA_DB); err != nil {
-			global.MAA_LOG.Error("repair contact verification permissions failed", zap.Error(err))
+		if !global.SkipStartupMigrations {
+			if err := systemService.CasbinServiceApp.EnsureCoreAdminPermissions(context.Background(), global.MAA_DB); err != nil {
+				global.MAA_LOG.Error("repair core administrator permissions failed", zap.Error(err))
+			}
+			if err := systemService.CasbinServiceApp.EnsureContactVerificationPermissions(context.Background(), global.MAA_DB); err != nil {
+				global.MAA_LOG.Error("repair contact verification permissions failed", zap.Error(err))
+			}
 		}
 	}
 }

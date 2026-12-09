@@ -215,7 +215,7 @@ func (a *smartAPI) Subscription(c *gin.Context) {
 }
 
 func (a *smartAPI) SaveSubscription(c *gin.Context) {
-	var input model.SmartReportSubscription
+	input := model.SmartReportSubscription{Enabled: true}
 	if err := c.ShouldBindJSON(&input); err != nil {
 		commonResponse.FailWithMessage("订阅参数不正确", c)
 		return
@@ -254,7 +254,7 @@ func (a *smartAPI) ExtractAnnouncement(c *gin.Context) {
 		commonResponse.FailWithMessage("公告参数不正确", c)
 		return
 	}
-	draft, err := Smart.AnnouncementDraft(utils.GetUserID(c), req.AnnouncementID)
+	draft, err := Smart.AnnouncementDraft(c.Request.Context(), utils.GetUserID(c), req.AnnouncementID)
 	if err != nil {
 		commonResponse.FailWithMessage(err.Error(), c)
 		return

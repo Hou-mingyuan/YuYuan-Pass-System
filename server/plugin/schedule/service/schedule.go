@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -31,16 +32,19 @@ type workScheduleService struct{}
 
 var reminderWorkerOnce sync.Once
 
+func ownedScheduleQuery(db *gorm.DB, userID uint) *gorm.DB {
+	// Project the model rather than SELECT * so additive tenant columns don't
+	// change the shape of cached queries or require extra column read grants.
+	return db.Session(&gorm.Session{QueryFields: true}).
+		Model(&model.WorkSchedule{}).Where("user_id = ?", userID)
+}
+
 func (s *workScheduleService) List(ctx context.Context, userID uint) ([]scheduleResponse.WorkSchedule, error) {
 	if userID == 0 {
 		return nil, errors.New("用户未登录")
 	}
 
-	var schedules []model.WorkSchedule
-	err := global.MAA_DB.WithContext(ctx).
-		Where("user_id = ?", userID).
-		Order("schedule_date ASC, schedule_time ASC, id ASC").
-		Find(&schedules).Error
+	schedules, err := loadCalendarSchedules(global.MAA_DB.WithContext(ctx), userID, "")
 	if err != nil {
 		return nil, err
 	}
@@ -65,11 +69,8 @@ func (s *workScheduleService) ListOccurrences(ctx context.Context, userID uint, 
 		return nil, errors.New("开始日期不能晚于结束日期")
 	}
 
-	var schedules []model.WorkSchedule
-	if err := global.MAA_DB.WithContext(ctx).
-		Where("user_id = ? AND schedule_date <= ?", userID, to.Format("2006-01-02")).
-		Order("schedule_date ASC, schedule_time ASC, id ASC").
-		Find(&schedules).Error; err != nil {
+	schedules, err := loadCalendarSchedules(global.MAA_DB.WithContext(ctx), userID, to.Format("2006-01-02"))
+	if err != nil {
 		return nil, err
 	}
 
@@ -90,6 +91,17 @@ func (s *workScheduleService) ListOccurrences(ctx context.Context, userID uint, 
 }
 
 func (s *workScheduleService) Create(ctx context.Context, userID uint, payload scheduleRequest.WorkScheduleUpsert) (scheduleResponse.WorkSchedule, error) {
+	return s.create(ctx, userID, payload, false)
+}
+
+// CreateOnce reuses an active schedule with the caller's stable client key only
+// after payload and (when enabled) current tenant verification. It never changes
+// the existing schedule. Concurrent first inserts can fail and be retried.
+func (s *workScheduleService) CreateOnce(ctx context.Context, userID uint, payload scheduleRequest.WorkScheduleUpsert) (scheduleResponse.WorkSchedule, error) {
+	return s.create(ctx, userID, payload, true)
+}
+
+func (s *workScheduleService) create(ctx context.Context, userID uint, payload scheduleRequest.WorkScheduleUpsert, reuseExisting bool) (scheduleResponse.WorkSchedule, error) {
 	if userID == 0 {
 		return scheduleResponse.WorkSchedule{}, errors.New("用户未登录")
 	}
@@ -98,9 +110,12 @@ func (s *workScheduleService) Create(ctx context.Context, userID uint, payload s
 		return scheduleResponse.WorkSchedule{}, err
 	}
 	if schedule.ClientKey == "" {
+		if reuseExisting {
+			return scheduleResponse.WorkSchedule{}, errors.New("请提供日程客户端标识")
+		}
 		schedule.ClientKey = "server-" + uuid.NewString()
 	}
-	if err = global.MAA_DB.WithContext(ctx).Create(&schedule).Error; err != nil {
+	if err = createScheduleRecord(global.MAA_DB.WithContext(ctx), &schedule, reuseExisting); err != nil {
 		return scheduleResponse.WorkSchedule{}, err
 	}
 	return toScheduleResponse(schedule), nil
@@ -117,14 +132,22 @@ func (s *workScheduleService) Update(ctx context.Context, userID uint, payload s
 	}
 
 	db := global.MAA_DB.WithContext(ctx)
+	if scheduleTenantCalendarEditEnabled() {
+		schedule, err := editTenantSchedule(db, userID, payload.ID, &updated)
+		if err != nil {
+			return scheduleResponse.WorkSchedule{}, err
+		}
+		return toScheduleResponse(schedule), nil
+	}
 	var schedule model.WorkSchedule
-	if err = db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("id = ? AND user_id = ?", payload.ID, userID).First(&schedule).Error; err != nil {
+	if err = withLegacyScheduleSchema(db, true, func(tx *gorm.DB, schema legacyScheduleSchema) error {
+		schedules := schema.table(tx, legacyScheduleTable)
+		if err := ownedScheduleQuery(schedules, userID).Where("id = ?", payload.ID).First(&schedule).Error; err != nil {
 			return err
 		}
 		updated.ID = schedule.ID
 		updated.ClientKey = schedule.ClientKey
-		result := tx.Model(&model.WorkSchedule{}).
+		result := schedules.Model(&model.WorkSchedule{}).
 			Where("id = ? AND user_id = ?", schedule.ID, userID).
 			Updates(scheduleUpdates(updated))
 		if result.Error != nil {
@@ -133,12 +156,20 @@ func (s *workScheduleService) Update(ctx context.Context, userID uint, payload s
 		if result.RowsAffected == 0 {
 			return gorm.ErrRecordNotFound
 		}
-		return clearScheduleNotifications(tx, userID, schedule.ID)
+		if err := clearScheduleNotifications(schema.table(tx, legacyReminderTable), userID, schedule.ID); err != nil {
+			return err
+		}
+		if schema == "" {
+			return nil
+		}
+		return ownedScheduleQuery(schedules, userID).Where("id = ?", schedule.ID).First(&schedule).Error
 	}); err != nil {
 		return scheduleResponse.WorkSchedule{}, err
 	}
-	if err = db.Where("id = ? AND user_id = ?", schedule.ID, userID).First(&schedule).Error; err != nil {
-		return scheduleResponse.WorkSchedule{}, err
+	if db.Dialector.Name() != "postgres" {
+		if err := ownedScheduleQuery(db, userID).Where("id = ?", schedule.ID).First(&schedule).Error; err != nil {
+			return scheduleResponse.WorkSchedule{}, err
+		}
 	}
 	return toScheduleResponse(schedule), nil
 }
@@ -147,15 +178,20 @@ func (s *workScheduleService) Delete(ctx context.Context, userID, id uint) error
 	if userID == 0 || id == 0 {
 		return errors.New("日程参数不正确")
 	}
-	return global.MAA_DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		result := tx.Where("id = ? AND user_id = ?", id, userID).Delete(&model.WorkSchedule{})
+	db := global.MAA_DB.WithContext(ctx)
+	if scheduleTenantCalendarEditEnabled() {
+		_, err := editTenantSchedule(db, userID, id, nil)
+		return err
+	}
+	return withLegacyScheduleSchema(db, true, func(tx *gorm.DB, schema legacyScheduleSchema) error {
+		result := schema.table(tx, legacyScheduleTable).Where("id = ? AND user_id = ?", id, userID).Delete(&model.WorkSchedule{})
 		if result.Error != nil {
 			return result.Error
 		}
 		if result.RowsAffected == 0 {
 			return gorm.ErrRecordNotFound
 		}
-		return clearScheduleNotifications(tx, userID, id)
+		return clearScheduleNotifications(schema.table(tx, legacyReminderTable), userID, id)
 	})
 }
 
@@ -167,7 +203,9 @@ func clearScheduleNotifications(db *gorm.DB, userID, scheduleID uint) error {
 }
 
 // ImportLegacy creates entries from the browser-only calendar exactly once per
-// client key. Existing server entries are deliberately never overwritten.
+// client key. Existing server entries are deliberately never overwritten. The
+// authenticated importer does not prove the original tenant of browser data;
+// keep these rows unassigned even when new schedules use tenant dual writes.
 func (s *workScheduleService) ImportLegacy(ctx context.Context, userID uint, payload scheduleRequest.LegacyScheduleImport) (int, error) {
 	if userID == 0 {
 		return 0, errors.New("用户未登录")
@@ -197,10 +235,15 @@ func (s *workScheduleService) ImportLegacy(ctx context.Context, userID uint, pay
 		prepared = append(prepared, schedule)
 	}
 
+	// Deduplicate before sorting so the first browser entry still wins. All
+	// overlapping batches then compete for unique client keys in the same order.
+	slices.SortFunc(prepared, func(a, b model.WorkSchedule) int {
+		return strings.Compare(a.ClientKey, b.ClientKey)
+	})
 	created := 0
-	err := global.MAA_DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := withLegacyScheduleSchema(global.MAA_DB.WithContext(ctx), true, func(tx *gorm.DB, schema legacyScheduleSchema) error {
 		for _, schedule := range prepared {
-			result := tx.Clauses(clause.OnConflict{
+			result := schema.table(tx, legacyScheduleTable).Clauses(clause.OnConflict{
 				Columns:   []clause.Column{{Name: "user_id"}, {Name: "client_key"}},
 				DoNothing: true,
 			}).Create(&schedule)
@@ -211,7 +254,22 @@ func (s *workScheduleService) ImportLegacy(ctx context.Context, userID uint, pay
 		}
 		return nil
 	})
-	return created, err
+	if err != nil {
+		return 0, err
+	}
+	return created, nil
+}
+
+// ownedScheduleNotifications is the inbox scope for both reads and updates.
+// Old or inconsistent rows are not actionable unless their exact parent still
+// belongs to the recipient. EXISTS also works in an ordinary UPDATE WHERE.
+func ownedScheduleNotifications(db *gorm.DB, schema legacyScheduleSchema, userID uint) *gorm.DB {
+	return schema.table(db, legacyReminderTable).Model(&model.WorkScheduleNotification{}).
+		Where("work_schedule_notifications.user_id = ?", userID).
+		Where(`EXISTS (SELECT 1 FROM ` + schema.relation(legacyScheduleTable) + ` schedule_parent
+			WHERE schedule_parent.id = work_schedule_notifications.schedule_id
+			  AND schedule_parent.user_id = work_schedule_notifications.user_id
+			  AND schedule_parent.deleted_at IS NULL)`)
 }
 
 func (s *workScheduleService) Notifications(ctx context.Context, userID uint, limit int) (scheduleResponse.NotificationResult, error) {
@@ -223,16 +281,35 @@ func (s *workScheduleService) Notifications(ctx context.Context, userID uint, li
 		limit = 12
 	}
 
-	db := global.MAA_DB.WithContext(ctx).
-		Model(&model.WorkScheduleNotification{}).
-		Joins("JOIN work_schedules ON work_schedules.id = work_schedule_notifications.schedule_id AND work_schedules.deleted_at IS NULL").
-		Where("work_schedule_notifications.user_id = ?", userID)
-	if err := db.Where("read_at IS NULL").Count(&result.UnreadCount).Error; err != nil {
+	db := global.MAA_DB.WithContext(ctx)
+	if scheduleTenantInboxEnabled() {
+		return tenantScheduleNotifications(db, userID, limit)
+	}
+	err := withLegacyScheduleSchema(db, false, func(tx *gorm.DB, schema legacyScheduleSchema) error {
+		var err error
+		result, err = readScheduleNotifications(ownedScheduleNotifications(tx, schema, userID), limit)
+		return err
+	})
+	if err != nil && db.Dialector.Name() == "postgres" {
+		return scheduleResponse.NotificationResult{List: make([]scheduleResponse.NotificationItem, 0)}, err
+	}
+	return result, err
+}
+
+func readScheduleNotifications(query *gorm.DB, limit int) (scheduleResponse.NotificationResult, error) {
+	result := scheduleResponse.NotificationResult{List: make([]scheduleResponse.NotificationItem, 0)}
+	// Keep the current unread-only inbox. Count and listing fork the same
+	// predicate so ordering and the page limit never affect the unread total.
+	unread := query.Where("work_schedule_notifications.read_at IS NULL").Session(&gorm.Session{})
+	if err := unread.Count(&result.UnreadCount).Error; err != nil {
 		return result, err
 	}
 
 	var notifications []model.WorkScheduleNotification
-	if err := db.Order("occurrence_at DESC, id DESC").Limit(limit).Find(&notifications).Error; err != nil {
+	// A stable projection keeps cached plans and legacy column grants valid after expansion.
+	if err := unread.Select("id", "schedule_id", "occurrence_at", "title", "content", "read_at").
+		Order("work_schedule_notifications.occurrence_at DESC, work_schedule_notifications.id DESC").
+		Limit(limit).Find(&notifications).Error; err != nil {
 		return result, err
 	}
 	result.List = make([]scheduleResponse.NotificationItem, 0, len(notifications))
@@ -253,17 +330,27 @@ func (s *workScheduleService) MarkNotificationRead(ctx context.Context, userID, 
 	if userID == 0 || id == 0 {
 		return errors.New("提醒参数不正确")
 	}
+	db := global.MAA_DB.WithContext(ctx)
+	if scheduleTenantInboxEnabled() {
+		return markTenantInbox(db, userID, id)
+	}
+	return withLegacyScheduleSchema(db, false, func(tx *gorm.DB, schema legacyScheduleSchema) error {
+		return markScheduleNotificationRead(ownedScheduleNotifications(tx, schema, userID).
+			Where("work_schedule_notifications.id = ?", id))
+	})
+}
+
+func markScheduleNotificationRead(query *gorm.DB) error {
 	now := time.Now()
-	result := global.MAA_DB.WithContext(ctx).Model(&model.WorkScheduleNotification{}).
-		Where("id = ? AND user_id = ? AND read_at IS NULL", id, userID).
-		Update("read_at", now)
+	target := query.Session(&gorm.Session{})
+	result := target.Where("work_schedule_notifications.read_at IS NULL").Update("read_at", now)
 	if result.Error != nil {
 		return result.Error
 	}
 	if result.RowsAffected == 0 {
+		// Repeated marks succeed only for an already-read reminder in scope.
 		var count int64
-		if err := global.MAA_DB.WithContext(ctx).Model(&model.WorkScheduleNotification{}).
-			Where("id = ? AND user_id = ?", id, userID).Count(&count).Error; err != nil {
+		if err := target.Where("work_schedule_notifications.read_at IS NOT NULL").Count(&count).Error; err != nil {
 			return err
 		}
 		if count == 0 {
@@ -277,23 +364,57 @@ func (s *workScheduleService) MarkAllNotificationsRead(ctx context.Context, user
 	if userID == 0 {
 		return errors.New("用户未登录")
 	}
-	now := time.Now()
-	return global.MAA_DB.WithContext(ctx).Model(&model.WorkScheduleNotification{}).
-		Where("user_id = ? AND read_at IS NULL", userID).
-		Update("read_at", now).Error
+	db := global.MAA_DB.WithContext(ctx)
+	if scheduleTenantInboxEnabled() {
+		return markTenantInbox(db, userID, 0)
+	}
+	return withLegacyScheduleSchema(db, false, func(tx *gorm.DB, schema legacyScheduleSchema) error {
+		return ownedScheduleNotifications(tx, schema, userID).
+			Where("work_schedule_notifications.read_at IS NULL").
+			Update("read_at", time.Now()).Error
+	})
 }
 
 // ScanDueNotifications records due occurrences from the start of the current
 // day. The database unique index prevents duplicates across repeated scans.
 func (s *workScheduleService) ScanDueNotifications(ctx context.Context, now time.Time) ([]model.WorkScheduleNotification, error) {
+	db := global.MAA_DB.WithContext(ctx)
+	var created []model.WorkScheduleNotification
+	var err error
+	if scheduleTenantDualWriteEnabled() {
+		err = withinScheduleTenantWrite(db, func(tx *gorm.DB) error {
+			created, err = scanDueNotifications(tx, now, true, "")
+			return err
+		})
+	} else if db.Dialector.Name() != "postgres" {
+		return scanDueNotifications(db, now, false, "")
+	} else {
+		err = withLegacyScheduleSchema(db, false, func(tx *gorm.DB, schema legacyScheduleSchema) error {
+			created, err = scanDueNotifications(tx, now, false, schema)
+			return err
+		})
+	}
+	if err != nil {
+		// The caller must not send notifications from a rolled-back scan.
+		return nil, err
+	}
+	return created, nil
+}
+
+func scanDueNotifications(db *gorm.DB, now time.Time, tenantWrite bool, schema legacyScheduleSchema) ([]model.WorkScheduleNotification, error) {
 	now = now.In(time.Local)
 	windowStart := startOfDay(now)
 	endDate := now.Format("2006-01-02")
 
 	var schedules []model.WorkSchedule
-	if err := global.MAA_DB.WithContext(ctx).
-		Where("schedule_date <= ?", endDate).
-		Find(&schedules).Error; err != nil {
+	// Keep the global scan's cached result shape stable across tenant expansion.
+	query := schema.table(db, legacyScheduleTable).Session(&gorm.Session{QueryFields: true}).Where("schedule_date <= ?", endDate)
+	if tenantWrite || schema != "" {
+		// Concurrent atomic scans must compete for occurrence keys in the
+		// same order so neither holds a later key while waiting for an earlier one.
+		query = query.Order("id ASC")
+	}
+	if err := query.Find(&schedules).Error; err != nil {
 		return nil, err
 	}
 
@@ -311,14 +432,11 @@ func (s *workScheduleService) ScanDueNotifications(ctx context.Context, now time
 				Title:        schedule.Title,
 				Content:      reminderContent(schedule),
 			}
-			result := global.MAA_DB.WithContext(ctx).Clauses(clause.OnConflict{
-				Columns:   []clause.Column{{Name: "user_id"}, {Name: "schedule_id"}, {Name: "occurrence_at"}},
-				DoNothing: true,
-			}).Create(&notification)
-			if result.Error != nil {
-				return created, result.Error
+			inserted, err := createDueScheduleReminder(schema.table(db, legacyReminderTable), &notification, tenantWrite, now)
+			if err != nil {
+				return created, err
 			}
-			if result.RowsAffected > 0 {
+			if inserted {
 				created = append(created, notification)
 			}
 		}

@@ -21,7 +21,6 @@ import (
 	invoiceModel "github.com/WangMi2022/mit-assets-admin/server/plugin/invoice/model"
 	invoiceRequest "github.com/WangMi2022/mit-assets-admin/server/plugin/invoice/model/request"
 	invoiceService "github.com/WangMi2022/mit-assets-admin/server/plugin/invoice/service"
-	scheduleModel "github.com/WangMi2022/mit-assets-admin/server/plugin/schedule/model"
 	scheduleRequest "github.com/WangMi2022/mit-assets-admin/server/plugin/schedule/model/request"
 	scheduleService "github.com/WangMi2022/mit-assets-admin/server/plugin/schedule/service"
 	"github.com/WangMi2022/mit-assets-admin/server/plugin/smart/model"
@@ -523,13 +522,15 @@ func (s *smartService) DeleteSession(userID, authorityID, id uint) error {
 }
 
 func todayRange() (time.Time, time.Time) {
-	now := time.Now()
+	return reportDayRange(time.Now())
+}
+
+func reportDayRange(now time.Time) (time.Time, time.Time) {
 	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	return start, start.AddDate(0, 0, 1)
 }
 
-func (s *smartService) buildReport(ctx context.Context, userID, authorityID uint) (common.JSONMap, string, error) {
-	start, end := todayRange()
+func (s *smartService) buildReport(ctx context.Context, userID, authorityID uint, start, end time.Time) (common.JSONMap, string, error) {
 	metrics := common.JSONMap{}
 	var count int64
 	if err := global.MAA_DB.Model(&assetModel.Asset{}).Where("created_at >= ? AND created_at < ?", start, end).Count(&count).Error; err != nil {
@@ -670,7 +671,7 @@ func (s *smartService) buildReport(ctx context.Context, userID, authorityID uint
 	if err != nil {
 		return nil, "", err
 	}
-	today := time.Now().Format("2006-01-02")
+	today := start.Format("2006-01-02")
 	scheduleCount := 0
 	for _, item := range schedules {
 		if item.Date == today {
@@ -747,10 +748,16 @@ func (s *smartService) buildReport(ctx context.Context, userID, authorityID uint
 }
 
 func (s *smartService) GenerateReport(ctx context.Context, userID, authorityID uint) (model.SmartDailyReport, error) {
+	return s.generateReportAt(ctx, userID, authorityID, time.Now())
+}
+
+func (s *smartService) generateReportAt(ctx context.Context, userID, authorityID uint, now time.Time) (model.SmartDailyReport, error) {
 	if userID == 0 {
 		return model.SmartDailyReport{}, errors.New("用户未登录")
 	}
-	metrics, summary, err := s.buildReport(ctx, userID, authorityID)
+	// Keep the metrics and upsert on the same local day, even at midnight.
+	start, end := reportDayRange(now)
+	metrics, summary, err := s.buildReport(ctx, userID, authorityID, start, end)
 	if err != nil {
 		return model.SmartDailyReport{}, err
 	}
@@ -761,17 +768,16 @@ func (s *smartService) GenerateReport(ctx context.Context, userID, authorityID u
 			generatedBy = "deterministic+model"
 		}
 	}
-	start, _ := todayRange()
-	now := time.Now()
 	report := model.SmartDailyReport{UserID: userID, AuthorityID: authorityID, ReportDate: start, Metrics: metrics, Summary: summary, GeneratedBy: generatedBy, GeneratedAt: now}
-	err = global.MAA_DB.Clauses(clause.OnConflict{
+	db := global.MAA_DB.WithContext(ctx)
+	err = db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "user_id"}, {Name: "authority_id"}, {Name: "report_date"}},
 		DoUpdates: clause.AssignmentColumns([]string{"metrics", "summary", "generated_by", "generated_at", "updated_at"}),
 	}).Create(&report).Error
 	if err != nil {
 		return model.SmartDailyReport{}, err
 	}
-	if err = global.MAA_DB.Where("user_id = ? AND authority_id = ? AND report_date = ?", userID, authorityID, start).First(&report).Error; err != nil {
+	if err = db.Where("user_id = ? AND authority_id = ? AND report_date = ?", userID, authorityID, start).First(&report).Error; err != nil {
 		return model.SmartDailyReport{}, err
 	}
 	return report, nil
@@ -831,10 +837,15 @@ func (s *smartService) SaveSubscription(userID uint, input model.SmartReportSubs
 	input.Channels = channels
 	input.ID = 0
 	input.UserID = userID
-	err = global.MAA_DB.Clauses(clause.OnConflict{
+	// Map inserts preserve explicit false instead of applying the model's true default.
+	now := global.MAA_DB.NowFunc()
+	err = global.MAA_DB.Model(&model.SmartReportSubscription{}).Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "user_id"}},
 		DoUpdates: clause.AssignmentColumns([]string{"enabled", "delivery_time", "channels", "updated_at"}),
-	}).Create(&input).Error
+	}).Create(map[string]any{
+		"user_id": userID, "enabled": input.Enabled, "delivery_time": input.DeliveryTime, "channels": input.Channels,
+		"created_at": now, "updated_at": now,
+	}).Error
 	if err != nil {
 		return input, err
 	}
@@ -942,14 +953,36 @@ func extractSchedule(title, content string) common.JSONMap {
 	return common.JSONMap{"title": strings.TrimSpace(title), "date": date, "time": clock, "location": location, "todos": todos, "note": note, "confidence": confidence}
 }
 
-func (s *smartService) AnnouncementDraft(userID, announcementID uint) (model.SmartDraft, error) {
+// Project the current model so additive ownership columns cannot change the
+// result shape of cached SmartDraft queries on existing PostgreSQL connections.
+const smartDraftModelColumns = "smart_drafts.id, smart_drafts.created_at, smart_drafts.updated_at, smart_drafts.deleted_at, " +
+	"smart_drafts.user_id, smart_drafts.dedup_key, smart_drafts.draft_type, smart_drafts.source_id, smart_drafts.status, " +
+	"smart_drafts.payload, smart_drafts.confidence, smart_drafts.expires_at, smart_drafts.last_error"
+
+func (s *smartService) AnnouncementDraft(ctx context.Context, userID, announcementID uint) (model.SmartDraft, error) {
+	if smartDraftTenantWriteEnabled() {
+		if userID == 0 || announcementID == 0 {
+			return model.SmartDraft{}, errors.New("公告或用户参数不正确")
+		}
+		draft, err := tenantAnnouncementDraft(ctx, global.MAA_DB, userID, announcementID)
+		if err != nil {
+			// Only explicit business outcomes are safe to surface; everything
+			// else (structure, RLS, constraints, driver errors) stays behind the
+			// same redaction boundary AcceptDraft uses.
+			if isAnnouncementDraftBusinessError(err) {
+				return model.SmartDraft{}, err
+			}
+			return model.SmartDraft{}, &smartDraftWriteError{cause: err}
+		}
+		return draft, nil
+	}
 	if userID == 0 || announcementID == 0 {
 		return model.SmartDraft{}, errors.New("公告或用户参数不正确")
 	}
 	now := time.Now()
 	dedupKey := fmt.Sprintf("schedule:%d:announcement:%d", userID, announcementID)
 	var existing model.SmartDraft
-	lookupErr := global.MAA_DB.Where("user_id = ? AND draft_type = ? AND source_id = ?", userID, model.DraftTypeSchedule, announcementID).Order("id DESC").First(&existing).Error
+	lookupErr := global.MAA_DB.Select(smartDraftModelColumns).Where("user_id = ? AND draft_type = ? AND source_id = ?", userID, model.DraftTypeSchedule, announcementID).Order("id DESC").First(&existing).Error
 	if lookupErr == nil {
 		if existing.Status == model.DraftStatusAccepted || existing.Status == model.DraftStatusProcessing || (existing.Status == model.DraftStatusDraft && (existing.ExpiresAt == nil || existing.ExpiresAt.After(now))) {
 			return existing, nil
@@ -982,7 +1015,7 @@ func (s *smartService) AnnouncementDraft(userID, announcementID uint) (model.Sma
 		return model.SmartDraft{}, err
 	}
 	if draft.ID == 0 {
-		if err := global.MAA_DB.Where("dedup_key = ?", dedupKey).First(&draft).Error; err != nil {
+		if err := global.MAA_DB.Select(smartDraftModelColumns).Where("dedup_key = ?", dedupKey).First(&draft).Error; err != nil {
 			return model.SmartDraft{}, err
 		}
 	}
@@ -1025,6 +1058,9 @@ func inferOperationType(text string) string {
 }
 
 func (s *smartService) OperationDraft(userID, authorityID uint, input OperationDraftInput) (model.SmartDraft, error) {
+	if smartDraftTenantWriteEnabled() {
+		return model.SmartDraft{}, errSmartDraftDependencyUnverified
+	}
 	if userID == 0 {
 		return model.SmartDraft{}, errors.New("用户未登录")
 	}
@@ -1125,8 +1161,15 @@ func scheduleDraftNote(payload common.JSONMap) string {
 }
 
 func (s *smartService) AcceptDraft(ctx context.Context, userID, authorityID uint, userName string, draftID uint) (any, error) {
+	if smartDraftTenantWriteEnabled() {
+		result, err := acceptTenantScheduleDraft(ctx, global.MAA_DB, userID, authorityID, draftID)
+		if err != nil {
+			return nil, &smartDraftWriteError{cause: err}
+		}
+		return result, nil
+	}
 	var draft model.SmartDraft
-	if err := global.MAA_DB.Where("id = ? AND user_id = ? AND status = ?", draftID, userID, model.DraftStatusDraft).First(&draft).Error; err != nil {
+	if err := global.MAA_DB.Select(smartDraftModelColumns).Where("id = ? AND user_id = ? AND status = ?", draftID, userID, model.DraftStatusDraft).First(&draft).Error; err != nil {
 		return nil, err
 	}
 	if draft.ExpiresAt != nil && draft.ExpiresAt.Before(time.Now()) {
@@ -1159,14 +1202,12 @@ func (s *smartService) AcceptDraft(ctx context.Context, userID, authorityID uint
 	switch draft.DraftType {
 	case model.DraftTypeSchedule:
 		payload := draft.Payload
-		clientKey := fmt.Sprint(payload["clientKey"])
-		created, err := scheduleService.WorkSchedule.Create(ctx, userID, scheduleRequest.WorkScheduleUpsert{ClientKey: clientKey, Title: fmt.Sprint(payload["title"]), Date: fmt.Sprint(payload["date"]), Time: fmt.Sprint(payload["time"]), Type: "announcement", Note: scheduleDraftNote(payload)})
+		clientKey, _ := payload["clientKey"].(string)
+		title, _ := payload["title"].(string)
+		date, _ := payload["date"].(string)
+		scheduleTime, _ := payload["time"].(string)
+		created, err := scheduleService.WorkSchedule.CreateOnce(ctx, userID, scheduleRequest.WorkScheduleUpsert{ClientKey: clientKey, Title: title, Date: date, Time: scheduleTime, Type: "announcement", Note: scheduleDraftNote(payload)})
 		if err != nil {
-			var existing scheduleModel.WorkSchedule
-			if lookupErr := global.MAA_DB.WithContext(ctx).Where("user_id = ? AND client_key = ?", userID, clientKey).First(&existing).Error; lookupErr == nil {
-				result = existing
-				break
-			}
 			return revert(err)
 		}
 		result = created
@@ -1191,8 +1232,12 @@ func (s *smartService) AcceptDraft(ctx context.Context, userID, authorityID uint
 }
 
 func (s *smartService) Drafts(userID uint, draftType string) ([]model.SmartDraft, error) {
+	if smartDraftTenantReadEnabled() {
+		rows, _, err := readTenantDrafts(global.MAA_DB, userID, draftType, nil, false)
+		return rows, err
+	}
 	var list []model.SmartDraft
-	db := global.MAA_DB.Where("user_id = ?", userID)
+	db := global.MAA_DB.Select(smartDraftModelColumns).Where("user_id = ?", userID)
 	if draftType != "" {
 		db = db.Where("draft_type = ?", draftType)
 	}
@@ -1201,6 +1246,9 @@ func (s *smartService) Drafts(userID uint, draftType string) ([]model.SmartDraft
 }
 
 func (s *smartService) DraftPage(userID uint, draftType string, pageInfo *commonRequest.PageInfo) ([]model.SmartDraft, int64, error) {
+	if smartDraftTenantReadEnabled() {
+		return readTenantDrafts(global.MAA_DB, userID, draftType, pageInfo, true)
+	}
 	query := global.MAA_DB.Model(&model.SmartDraft{}).Where("user_id = ?", userID)
 	if draftType != "" {
 		query = query.Where("draft_type = ?", draftType)
@@ -1210,6 +1258,6 @@ func (s *smartService) DraftPage(userID uint, draftType string, pageInfo *common
 		return nil, 0, err
 	}
 	var list []model.SmartDraft
-	err := query.Order("created_at DESC, id DESC").Scopes(pageInfo.Paginate()).Find(&list).Error
+	err := query.Select(smartDraftModelColumns).Order("created_at DESC, id DESC").Scopes(pageInfo.Paginate()).Find(&list).Error
 	return list, total, err
 }

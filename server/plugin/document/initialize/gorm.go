@@ -8,8 +8,13 @@ import (
 	"go.uber.org/zap"
 )
 
-func Gorm(ctx context.Context) {
-	if err := global.MAA_DB.WithContext(ctx).AutoMigrate(&model.Document{}); err != nil {
+func Gorm(ctx context.Context) error {
+	if global.SkipStartupMigrations {
+		return nil
+	}
+	err := global.MAA_DB.WithContext(ctx).AutoMigrate(&model.Document{}, &model.FileCleanupJob{})
+	if err != nil && global.MAA_LOG != nil {
 		global.MAA_LOG.Error("文档模块数据表迁移失败", zap.Error(err))
 	}
+	return err
 }

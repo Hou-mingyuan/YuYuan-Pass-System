@@ -50,18 +50,18 @@
             @keyup.enter="openDocument(row)"
           >
             <span class="doc-icon" :class="docType(row).group">
-              <el-icon><Document /></el-icon>
+              <el-icon><component :is="docType(row).icon" /></el-icon>
             </span>
             <span class="doc-card-body">
               <span class="doc-name">{{ row.title || row.originalName }}</span>
               <span class="doc-subtitle">{{ row.originalName }}</span>
               <span class="doc-meta">
                 <el-tag size="small" effect="plain">{{ docType(row).label }}</el-tag>
-                <span>{{ fileSize(row.fileSize) }}</span>
-                <span>{{ dateText(row.UpdatedAt || row.updatedAt) }}</span>
+                <span class="doc-meta-item">{{ fileSize(row.fileSize) }}</span>
+                <span class="doc-meta-item">{{ dateText(row.UpdatedAt || row.updatedAt) }}</span>
               </span>
             </span>
-            <el-button type="danger" link :icon="Delete" class="doc-delete" :loading="deletingId === row.ID" @click.stop="removeDocument(row)">删除</el-button>
+            <el-button link :icon="Delete" class="doc-delete" :loading="deletingId === row.ID" @click.stop="removeDocument(row)">删除</el-button>
           </div>
 
           <AppEmptyState v-if="!loading && !tableData.length" compact title="文档库为空" description="上传第一份业务文档后，可在右侧查看原文件和在线版本。">
@@ -223,10 +223,10 @@
                       />
                       <el-alert v-if="excelParseError" class="excel-tip" type="warning" :closable="false" show-icon :title="excelParseError" />
 
-                      <div v-if="excelState.spreadsheetData.length" class="excel-readonly-preview">
+                      <div v-if="excelWorkbook.sheets.length" class="excel-readonly-preview">
                         <SpreadsheetEditor
-                          :key="`excel-preview-${editor.ID}-${excelState.spreadsheetData.length}`"
-                          :model-value="excelState.spreadsheetData"
+                          :key="`excel-preview-${editor.ID}-${excelWorkbook.sheets.length}`"
+                          :model-value="excelWorkbook.sheets"
                           readonly
                         />
                       </div>
@@ -261,19 +261,27 @@
           </el-tabs>
         </template>
 
-        <AppEmptyState
-          v-else
-          class="editor-empty"
-          title="选择一份文档"
-          description="从左侧文档列表选择记录，右侧将显示原文件预览、在线内容和版本操作。"
-          :highlights="total ? [`当前共有 ${total} 份文档`] : ['当前文档库为空']"
-        >
-          <template #actions>
-            <el-upload :show-file-list="false" :http-request="uploadFile" :before-upload="beforeUpload">
-              <el-button type="primary" :icon="UploadFilled" :loading="uploading">上传文档</el-button>
-            </el-upload>
-          </template>
-        </AppEmptyState>
+        <div v-else class="editor-empty-stage">
+          <div class="editor-empty-copy">
+            <span class="editor-empty-badge"><el-icon><Reading /></el-icon></span>
+            <h3>从左侧选择文档进行预览或在线维护</h3>
+            <p>
+              {{ total ? `当前文档库共收录 ${total} 份资料，点击左侧条目即可查看原件或在线编辑。` : '当前文档库暂无资料，可将文件直接拖入下方区域快速归档。' }}
+            </p>
+          </div>
+          <el-upload
+            drag
+            class="editor-dropzone"
+            :show-file-list="false"
+            :http-request="uploadFile"
+            :before-upload="beforeUpload"
+            accept=".txt,.md,.markdown,.html,.htm,.json,.xml,.csv,.yaml,.yml,.ini,.conf,.log,.doc,.docs,.docx,.pdf,.xls,.xlsx"
+          >
+            <el-icon class="dropzone-icon"><UploadFilled /></el-icon>
+            <div class="dropzone-title">将文档拖拽到此处，或 <em>点击选择文件上传</em></div>
+            <div class="dropzone-hint">支持 Word、Excel、PDF、Markdown、JSON、CSV 等格式，单文件上限 100 MB</div>
+          </el-upload>
+        </div>
       </section>
     </section>
 
@@ -281,35 +289,52 @@
       v-model="excelEditorVisible"
       append-to-body
       destroy-on-close
+      :show-close="false"
       class="excel-editor-dialog"
       width="min(96vw, 1480px)"
-      top="4vh"
+      top="3vh"
       :close-on-click-modal="false"
     >
       <template #header>
         <div class="excel-dialog-header">
-          <div>
-            <p class="eyebrow">EXCEL EDITOR</p>
-            <h3>{{ current.originalName || '编辑表格' }}</h3>
-            <span>在独立编辑框中修改表格，保存后写入系统在线版本。</span>
+          <div class="excel-dialog-brand">
+            <span class="excel-dialog-badge" aria-hidden="true">
+              <el-icon><Document /></el-icon>
+            </span>
+            <div class="excel-dialog-copy">
+              <h3>{{ current.originalName || '编辑表格' }}</h3>
+              <span>在线工作簿编辑 · 保存仅写入系统在线版本，不修改原始文件</span>
+            </div>
           </div>
-          <el-button :icon="Refresh" :loading="excelLoading || previewLoading" @click="loadExcelFromOriginal(true)">从原文件重新解析</el-button>
+          <div class="excel-dialog-header-actions">
+            <el-button :icon="Refresh" :loading="excelLoading || previewLoading" @click="loadExcelFromOriginal(true)">从原文件重新解析</el-button>
+            <span class="excel-dialog-divider" aria-hidden="true" />
+            <button
+              type="button"
+              class="excel-dialog-close"
+              aria-label="关闭表格编辑框"
+              title="关闭"
+              @click="excelEditorVisible = false"
+            >
+              <el-icon><Close /></el-icon>
+            </button>
+          </div>
         </div>
       </template>
 
       <div class="excel-dialog-body">
         <SpreadsheetEditor
           v-if="excelEditorVisible"
-          :model-value="excelState.spreadsheetData"
+          :model-value="excelWorkbook.sheets"
           @update:model-value="updateSpreadsheetData"
         />
       </div>
 
       <template #footer>
         <div class="excel-dialog-footer">
-          <span>提示：关闭编辑框不会覆盖原文件；只有点击“保存在线版本”才会写入系统在线内容。</span>
-          <div>
-            <el-button @click="excelEditorVisible = false">关闭</el-button>
+          <span>支持单击选中、双击或按回车编辑单元格，拖拽列头边线可调整列宽。</span>
+          <div class="excel-dialog-footer-actions">
+            <el-button @click="excelEditorVisible = false">取消</el-button>
             <el-button type="primary" :icon="Check" :loading="saving" @click="saveExcelAndClose">保存在线版本</el-button>
           </div>
         </div>
@@ -319,16 +344,18 @@
 </template>
 
 <script setup>
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Check, Delete, Document, Download, Edit, Refresh, Search, UploadFilled } from '@element-plus/icons-vue'
+import { Check, Close, Delete, Document, Download, Edit, Grid, Reading, Refresh, Search, Tickets, UploadFilled } from '@element-plus/icons-vue'
 import { deleteDocument, downloadDocumentFile, getDocumentDetail, getDocumentList, updateDocumentContent, uploadDocument } from '@/plugin/document/api/document'
 import { formatDateText } from '@/utils/format'
 import AppPageHeader from '@/components/page/AppPageHeader.vue'
 import AppEmptyState from '@/components/page/AppEmptyState.vue'
 import PdfPreview from '@/components/office/PdfPreview.vue'
 import { usePagedList } from '@/hooks/usePagedList'
+import { createBlankSpreadsheetSheet } from '../utils/spreadsheet'
+import { isExcelContentTooLarge, parseStoredExcelContent, serializeExcelContent, workbookToSpreadsheetData } from '../utils/spreadsheetContent'
 
 const RichEdit = defineAsyncComponent(() => import('@/components/richtext/rich-edit.vue'))
 const SpreadsheetEditor = defineAsyncComponent(() => import('@/plugin/document/components/SpreadsheetEditor.vue'))
@@ -357,10 +384,9 @@ const activePane = ref('preview')
 const editingStarted = ref(false)
 const current = ref({})
 const editor = reactive({ ID: 0, title: '', content: '', remarks: '' })
-const excelState = reactive({ sheets: [], activeSheet: '', spreadsheetData: [] })
+const excelWorkbook = shallowRef({ sheets: [] })
 const excelLoading = ref(false)
 const excelParseError = ref('')
-const excelDirty = ref(false)
 const excelHasStoredContent = ref(false)
 const excelEditorVisible = ref(false)
 const wordLoading = ref(false)
@@ -456,212 +482,27 @@ const richEditorHeight = computed(() => {
 })
 
 
-const excelStoredType = 'asset-center-excel-v1'
-const spreadsheetStoredType = 'asset-center-spreadsheet-v2'
-const normalizeExcelRows = (rows = []) => {
-  const normalized = (Array.isArray(rows) ? rows : [])
-    .map((row) => (Array.isArray(row) ? row : [row]).map((cell) => cell == null ? '' : String(cell)))
-    .filter((row) => row.some((cell) => String(cell || '').trim() !== ''))
-  if (!normalized.length) normalized.push([''])
-  return normalized
-}
-
-const createBlankSpreadsheetSheet = (name = 'Sheet1') => ({
-  name,
-  rows: { len: 100 },
-  cols: { len: 26 },
-  merges: [],
-  styles: [],
-  validations: [],
-  freeze: 'A1'
-})
-
-const rowsToSpreadsheetSheet = (sheet, index = 0) => {
-  const rows = normalizeExcelRows(sheet?.rows)
-  const rowData = { len: Math.max(100, rows.length + 20) }
-  let maxCol = 26
-  rows.forEach((row, rowIndex) => {
-    const cells = {}
-    row.forEach((cell, colIndex) => {
-      maxCol = Math.max(maxCol, colIndex + 1)
-      if (String(cell || '') !== '') {
-        cells[colIndex] = { text: String(cell) }
-      }
-    })
-    if (Object.keys(cells).length) {
-      rowData[rowIndex] = { cells }
-    }
-  })
-  return {
-    ...createBlankSpreadsheetSheet(String(sheet?.name || `Sheet${index + 1}`)),
-    rows: rowData,
-    cols: { len: maxCol }
-  }
-}
-
-const spreadsheetSheetToRows = (sheet) => {
-  const rowsObj = sheet?.rows || {}
-  const rows = []
-  Object.keys(rowsObj).forEach((rowKey) => {
-    const rowIndex = Number(rowKey)
-    if (Number.isNaN(rowIndex)) return
-    const row = []
-    const cells = rowsObj[rowKey]?.cells || {}
-    Object.keys(cells).forEach((colKey) => {
-      const colIndex = Number(colKey)
-      if (Number.isNaN(colIndex)) return
-      row[colIndex] = cells[colKey]?.text == null ? '' : String(cells[colKey].text)
-    })
-    rows[rowIndex] = row
-  })
-  return normalizeExcelRows(rows)
-}
-
-const normalizeSpreadsheetData = (sheets = []) => {
-  const source = Array.isArray(sheets) && sheets.length ? sheets : [createBlankSpreadsheetSheet()]
-  return source.map((sheet, index) => {
-    if (Array.isArray(sheet?.rows)) {
-      return rowsToSpreadsheetSheet(sheet, index)
-    }
-    const rows = sheet?.rows && typeof sheet.rows === 'object' ? { ...sheet.rows } : { len: 100 }
-    const cols = sheet?.cols && typeof sheet.cols === 'object' ? { ...sheet.cols } : { len: 26 }
-    rows.len = Math.max(Number(rows.len || 0), 100)
-    cols.len = Math.max(Number(cols.len || 0), 26)
-    return {
-      ...createBlankSpreadsheetSheet(String(sheet?.name || `Sheet${index + 1}`)),
-      ...sheet,
-      name: String(sheet?.name || `Sheet${index + 1}`),
-      rows,
-      cols,
-      merges: Array.isArray(sheet?.merges) ? sheet.merges : [],
-      styles: Array.isArray(sheet?.styles) ? sheet.styles : [],
-      validations: Array.isArray(sheet?.validations) ? sheet.validations : [],
-      freeze: sheet?.freeze || 'A1'
-    }
-  })
-}
-
-const workbookToSpreadsheetData = (workbook) => {
-  const sheets = []
-  workbook.worksheets.forEach((worksheet, sheetIndex) => {
-    const sheet = createBlankSpreadsheetSheet(worksheet.name || `Sheet${sheetIndex + 1}`)
-    const rows = { len: Math.max(100, Number(worksheet.rowCount || 0) + 20) }
-    const cols = { len: Math.max(26, Number(worksheet.columnCount || 0) + 6) }
-    const styles = []
-    const styleIndexMap = new Map()
-    const colorFromExcel = (color) => {
-      const value = String(color?.argb || '').trim()
-      return value.length >= 6 ? `#${value.slice(-6)}` : ''
-    }
-    const styleOfCell = (cell) => {
-      if (!cell?.font && !cell?.fill && !cell?.alignment) return undefined
-      const style = {
-        bgcolor: colorFromExcel(cell.fill?.fgColor) || '#ffffff',
-        align: ['left', 'center', 'right'].includes(cell.alignment?.horizontal) ? cell.alignment.horizontal : 'left',
-        valign: ['top', 'bottom'].includes(cell.alignment?.vertical) ? cell.alignment.vertical : 'middle',
-        textwrap: !!cell.alignment?.wrapText,
-        color: colorFromExcel(cell.font?.color) || '#111827',
-        font: {
-          name: cell.font?.name || 'Microsoft YaHei',
-          size: Number(cell.font?.size || 10),
-          bold: !!cell.font?.bold,
-          italic: !!cell.font?.italic
-        }
-      }
-      const key = JSON.stringify(style)
-      if (!styleIndexMap.has(key)) {
-        styleIndexMap.set(key, styles.length)
-        styles.push(style)
-      }
-      return styleIndexMap.get(key)
-    }
-    worksheet.columns.forEach((column, index) => {
-      const width = Number(column?.width || 0)
-      if (width > 0) cols[index] = { width: Math.max(60, Math.round(width * 8)) }
-    })
-    worksheet.eachRow({ includeEmpty: true }, (row, rowIndex) => {
-      if (row.height) rows[rowIndex - 1] = { height: Math.max(24, Math.round(row.height * 1.33)) }
-      const cells = {}
-      row.eachCell({ includeEmpty: true }, (cell, columnIndex) => {
-        const text = cell.text == null ? '' : String(cell.text)
-        const style = styleOfCell(cell)
-        if (text !== '' || style !== undefined) {
-          cells[columnIndex - 1] = { text }
-          if (style !== undefined) cells[columnIndex - 1].style = style
-        }
-      })
-      if (Object.keys(cells).length) rows[rowIndex - 1] = { ...(rows[rowIndex - 1] || {}), cells }
-    })
-    sheet.merges = Array.isArray(worksheet.model?.merges) ? worksheet.model.merges : []
-    sheet.rows = rows
-    sheet.cols = cols
-    sheet.styles = styles
-    sheets.push(sheet)
-  })
-  return normalizeSpreadsheetData(sheets)
-}
-
 const resetExcelEditor = () => {
-  excelState.sheets = []
-  excelState.activeSheet = ''
-  excelState.spreadsheetData = []
+  excelWorkbook.value = { sheets: [] }
   excelParseError.value = ''
-  excelDirty.value = false
   excelHasStoredContent.value = false
 }
 
-const parseStoredExcelContent = (content) => {
-  const text = String(content || '').trim()
-  if (!text) return null
-  try {
-    const data = JSON.parse(text)
-    if (data?.type === spreadsheetStoredType && Array.isArray(data.sheets)) {
-      return normalizeSpreadsheetData(data.sheets)
-    }
-    if (data?.type === excelStoredType && Array.isArray(data.sheets)) {
-      return normalizeSpreadsheetData(data.sheets.map((sheet, index) => ({
-        name: String(sheet?.name || `Sheet${index + 1}`),
-        rows: normalizeExcelRows(sheet?.rows)
-      })))
-    }
-    return null
-  } catch {
-    return null
-  }
-}
-
 const hydrateExcelFromStoredContent = (content) => {
-  const sheets = parseStoredExcelContent(content)
-  if (!sheets) {
+  const workbook = parseStoredExcelContent(content)
+  if (!workbook) {
     resetExcelEditor()
     return false
   }
-  const spreadsheetData = normalizeSpreadsheetData(sheets)
-  excelState.spreadsheetData = spreadsheetData
-  excelState.sheets = spreadsheetData.map((sheet) => ({ name: sheet.name, rows: spreadsheetSheetToRows(sheet) }))
-  excelState.activeSheet = spreadsheetData[0]?.name || ''
+  excelWorkbook.value = workbook
   excelParseError.value = ''
-  excelDirty.value = false
   excelHasStoredContent.value = true
   return true
 }
 
-const markExcelDirty = () => {
-  excelDirty.value = true
-}
-
-const serializeExcelContent = () => JSON.stringify({
-  type: spreadsheetStoredType,
-  sheets: normalizeSpreadsheetData(excelState.spreadsheetData)
-}, null, 2)
-
 const applyExcelSheets = (sheets) => {
-  const spreadsheetData = normalizeSpreadsheetData(sheets)
-  excelState.spreadsheetData = spreadsheetData
-  excelState.sheets = spreadsheetData.map((sheet) => ({ name: sheet.name, rows: spreadsheetSheetToRows(sheet) }))
-  excelState.activeSheet = spreadsheetData[0]?.name || ''
+  updateSpreadsheetData(sheets)
   excelParseError.value = ''
-  excelDirty.value = false
 }
 
 const parseExcelArrayBuffer = async (arrayBuffer, force = false) => {
@@ -686,23 +527,18 @@ const parseExcelArrayBuffer = async (arrayBuffer, force = false) => {
     excelHasStoredContent.value = false
   } catch (error) {
     excelParseError.value = 'Excel 原文件解析失败，请确认文件格式是否正确；仍可手动新增行列维护在线版本。'
-    if (!excelState.spreadsheetData.length) applyExcelSheets([createBlankSpreadsheetSheet()])
+    if (!excelWorkbook.value.sheets.length) applyExcelSheets([createBlankSpreadsheetSheet()])
   } finally {
     excelLoading.value = false
   }
 }
 
-const updateSpreadsheetData = (data) => {
-  const previousActiveSheet = excelState.activeSheet
-  const spreadsheetData = normalizeSpreadsheetData(data)
-  excelState.spreadsheetData = spreadsheetData
-  excelState.sheets = spreadsheetData.map((sheet) => ({ name: sheet.name, rows: spreadsheetSheetToRows(sheet) }))
-  excelState.activeSheet = spreadsheetData.find((sheet) => sheet.name === previousActiveSheet)?.name || spreadsheetData[0]?.name || ''
-  markExcelDirty()
+const updateSpreadsheetData = (sheets) => {
+  excelWorkbook.value = { ...excelWorkbook.value, sheets }
 }
 
 const openExcelEditor = () => {
-  if (!excelState.spreadsheetData.length) applyExcelSheets([createBlankSpreadsheetSheet()])
+  if (!excelWorkbook.value.sheets.length) applyExcelSheets([createBlankSpreadsheetSheet()])
   excelEditorVisible.value = true
 }
 
@@ -743,12 +579,12 @@ const loadWordFromOriginal = async (force = false) => {
 
 const docType = (doc = {}) => {
   const ext = extFromDoc(doc)
-  if (markdownExts.includes(ext)) return { label: 'MD', group: 'markdown', groupLabel: 'MARKDOWN' }
-  if (plainTextExts.includes(ext)) return { label: ext.toUpperCase(), group: 'text', groupLabel: 'TEXT DOCUMENT' }
-  if (docExts.includes(ext)) return { label: ext === 'docx' ? 'DOCX' : 'DOC', group: 'word', groupLabel: 'WORD DOCUMENT' }
-  if (excelPreviewExts.includes(ext)) return { label: ext.toUpperCase(), group: 'excel', groupLabel: 'EXCEL DOCUMENT' }
-  if (pdfPreviewExts.includes(ext)) return { label: 'PDF', group: 'pdf', groupLabel: 'PDF DOCUMENT' }
-  return { label: ext ? ext.toUpperCase() : 'FILE', group: 'file', groupLabel: 'DOCUMENT' }
+  if (markdownExts.includes(ext)) return { label: 'MD', group: 'markdown', groupLabel: 'MARKDOWN', icon: Tickets }
+  if (plainTextExts.includes(ext)) return { label: ext.toUpperCase(), group: 'text', groupLabel: 'TEXT DOCUMENT', icon: Tickets }
+  if (docExts.includes(ext)) return { label: ext === 'docx' ? 'DOCX' : 'DOC', group: 'word', groupLabel: 'WORD DOCUMENT', icon: Reading }
+  if (excelPreviewExts.includes(ext)) return { label: ext.toUpperCase(), group: 'excel', groupLabel: 'EXCEL DOCUMENT', icon: Grid }
+  if (pdfPreviewExts.includes(ext)) return { label: 'PDF', group: 'pdf', groupLabel: 'PDF DOCUMENT', icon: Document }
+  return { label: ext ? ext.toUpperCase() : 'FILE', group: 'file', groupLabel: 'DOCUMENT', icon: Document }
 }
 
 const shouldPreview = (doc = {}) => {
@@ -875,7 +711,7 @@ const startEditing = async () => {
   if (!editor.ID) return
   editingStarted.value = true
   activePane.value = 'edit'
-  if (isExcelPreview.value && !excelState.spreadsheetData.length) {
+  if (isExcelPreview.value && !excelWorkbook.value.sheets.length) {
     await loadExcelFromOriginal(false)
   }
   if (isDocxPreview.value && !String(editor.content || '').trim()) {
@@ -925,7 +761,16 @@ const saveDocument = async () => {
     return false
   }
   if (isExcelPreview.value) {
-    editor.content = serializeExcelContent()
+    if (excelLoading.value || (!excelHasStoredContent.value && previewLoading.value)) {
+      ElMessage.warning('请等待原始工作簿解析完成后再保存')
+      return false
+    }
+    const content = serializeExcelContent(excelWorkbook.value)
+    if (isExcelContentTooLarge(content)) {
+      ElMessage.warning('在线工作簿超过 2 MB，未保存。原始文件和现有在线版本均保留。')
+      return false
+    }
+    editor.content = content
   }
   saving.value = true
   try {
@@ -1162,12 +1007,25 @@ onBeforeUnmount(() => {
 .doc-meta {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: nowrap;
+  gap: 6px;
   min-width: 0;
+  white-space: nowrap;
+}
+
+.doc-meta-item {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .doc-delete {
   min-width: 44px;
+  color: var(--el-text-color-secondary);
+}
+
+.doc-delete:hover,
+.doc-delete:focus-visible {
+  color: var(--na-danger, #dc2626);
 }
 
 .pagination-wrap {
@@ -1407,20 +1265,87 @@ onBeforeUnmount(() => {
 
 .excel-dialog-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 16px;
 }
 
+.excel-dialog-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.excel-dialog-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 38px;
+  height: 38px;
+  border: 1px solid rgb(22 163 74 / 20%);
+  border-radius: 10px;
+  background: rgb(22 163 74 / 10%);
+  color: #15803d;
+  font-size: 18px;
+}
+
+.excel-dialog-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
 .excel-dialog-header h3 {
   margin: 0;
+  overflow: hidden;
   color: var(--el-text-color-primary);
-  font-size: 18px;
+  font-size: 16px;
   font-weight: 700;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.excel-dialog-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.excel-dialog-divider {
+  width: 1px;
+  height: 20px;
+  background: var(--el-border-color-light);
+}
+
+.excel-dialog-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--el-text-color-secondary);
+  font-size: 17px;
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
+}
+
+.excel-dialog-close:hover {
+  border-color: var(--el-border-color);
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-primary);
 }
 
 .excel-dialog-body {
-  min-height: 560px;
+  min-height: 540px;
 }
 
 .excel-dialog-footer {
@@ -1430,8 +1355,15 @@ onBeforeUnmount(() => {
   gap: 14px;
 }
 
+.excel-dialog-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
 :global(.excel-editor-dialog .el-dialog__body) {
-  padding: 0 20px 16px;
+  padding: 14px 20px 16px;
 }
 
 :global(.excel-editor-dialog .el-dialog__footer) {
@@ -1440,7 +1372,7 @@ onBeforeUnmount(() => {
 }
 
 :global(.excel-editor-dialog .el-dialog__header) {
-  padding: 18px 20px 14px;
+  padding: 14px 20px;
   border-bottom: 1px solid var(--el-border-color-light);
 }
 
@@ -1490,6 +1422,8 @@ onBeforeUnmount(() => {
 }
 
 .preview-stage {
+  min-width: 0;
+  max-width: 100%;
   min-height: 620px;
   overflow: hidden;
   border: 1px solid var(--el-border-color-light);
@@ -1498,6 +1432,8 @@ onBeforeUnmount(() => {
 }
 
 .source-spreadsheet-preview {
+  min-width: 0;
+  max-width: 100%;
   min-height: 620px;
   background: #fff;
 }
@@ -1543,8 +1479,99 @@ onBeforeUnmount(() => {
   background: #64748b;
 }
 
-.editor-empty {
-  min-height: clamp(280px, calc(100vh - 370px), 420px);
+.editor-empty-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 22px;
+  min-height: clamp(340px, calc(100vh - 340px), 520px);
+  padding: 28px 24px;
+}
+
+.editor-empty-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: 460px;
+  text-align: center;
+}
+
+.editor-empty-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 46px;
+  margin-bottom: 12px;
+  border-radius: 13px;
+  background: var(--na-primary-soft);
+  color: var(--na-primary);
+  font-size: 22px;
+}
+
+.editor-empty-copy h3 {
+  margin: 0 0 6px;
+  color: var(--na-foreground);
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.editor-empty-copy p {
+  margin: 0;
+  color: var(--na-muted-foreground);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.editor-dropzone {
+  width: min(100%, 480px);
+}
+
+.editor-dropzone :deep(.el-upload) {
+  width: 100%;
+}
+
+.editor-dropzone :deep(.el-upload-dragger) {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 26px 20px;
+  border: 1.5px dashed var(--na-border-strong);
+  border-radius: 14px;
+  background: var(--na-surface-subtle);
+  transition: border-color 160ms ease, background-color 160ms ease;
+}
+
+.editor-dropzone :deep(.el-upload-dragger:hover) {
+  border-color: var(--na-primary);
+  background: var(--na-primary-soft);
+}
+
+.dropzone-icon {
+  margin-bottom: 8px;
+  color: var(--na-primary);
+  font-size: 28px;
+}
+
+.dropzone-title {
+  color: var(--na-foreground);
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.dropzone-title em {
+  color: var(--na-primary);
+  font-style: normal;
+  font-weight: 650;
+}
+
+.dropzone-hint {
+  margin-top: 5px;
+  color: var(--na-muted-foreground);
+  font-size: 12px;
 }
 
 @media (max-width: 1280px) {

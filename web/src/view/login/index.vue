@@ -7,14 +7,30 @@
       class="na-auth-visual"
       :aria-label="`${brandingStore.systemName}登录背景`"
     >
+      <div class="na-auth-visual-base" aria-hidden="true">
+        <span class="base-glow base-glow--primary" />
+        <span class="base-glow base-glow--cyan" />
+        <span class="base-glow base-glow--violet" />
+        <span class="base-grid" />
+        <span class="base-orbit base-orbit--outer" />
+        <span class="base-orbit base-orbit--inner" />
+        <span class="base-horizon" />
+      </div>
       <img
         v-if="activeBackgroundUrl"
+        ref="bgImageRef"
         :src="activeBackgroundUrl"
         alt=""
         class="na-auth-bg-image"
         :class="{ 'is-loaded': backgroundLoaded }"
         @load="handleBackgroundLoad"
         @error="handleBackgroundError"
+      />
+      <WaterRippleCanvas
+        ref="waterRippleRef"
+        :image-el="bgImageRef"
+        :image-version="backgroundVersion"
+        :ready="backgroundLoaded"
       />
       <div class="na-auth-bg-scrim" aria-hidden="true" />
       <a class="na-auth-brand" href="#/login" :aria-label="`${brandingStore.systemName}登录页`">
@@ -23,7 +39,20 @@
       </a>
     </section>
 
-    <main class="na-auth-main">
+    <main
+      ref="authMainRef"
+      class="na-auth-main"
+      @pointerdown="handleMainRipple"
+    >
+      <div class="na-main-ripple-layer" aria-hidden="true">
+        <span
+          v-for="ripple in mainRipples"
+          :key="ripple.id"
+          class="na-surface-ripple"
+          :style="{ left: `${ripple.x}px`, top: `${ripple.y}px` }"
+          @animationend="removeMainRipple(ripple.id)"
+        />
+      </div>
       <div class="na-auth-panel-shell">
         <div class="na-auth-panel-aura" aria-hidden="true" />
         <section class="na-auth-panel" aria-labelledby="login-title">
@@ -90,8 +119,20 @@
                   type="primary"
                   size="large"
                   :loading="submitting"
+                  @pointerdown="handleButtonRipple"
                   @click="submitForm"
-                >登录</el-button>
+                >
+                  <span class="na-btn-ripple-layer" aria-hidden="true">
+                    <span
+                      v-for="ripple in buttonRipples"
+                      :key="ripple.id"
+                      class="na-btn-ripple"
+                      :style="{ left: `${ripple.x}px`, top: `${ripple.y}px`, width: `${ripple.size}px`, height: `${ripple.size}px` }"
+                      @animationend="removeButtonRipple(ripple.id)"
+                    />
+                  </span>
+                  <span class="na-btn-label">登录</span>
+                </el-button>
               </el-form-item>
               <el-form-item v-if="isDev">
                 <el-button
@@ -111,12 +152,13 @@
 <script setup>
 import { captcha } from '@/api/user'
 import { checkDB } from '@/api/initdb'
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useRouter } from 'vue-router'
 import { useUserStore } from '@/pinia/modules/user'
 import { useBrandingStore } from '@/pinia'
 import Logo from '@/components/logo/index.vue'
+import WaterRippleCanvas from './components/WaterRippleCanvas.vue'
 import { isDev } from '@/utils/env.js'
 import { getCurrentLoginBackground } from '@/api/systemSettings'
 import defaultBackground from '@/assets/login_background.jpg'
@@ -195,6 +237,64 @@ const loginBackgroundUrl = ref(cachedBg?.url || '')
 const latestServerBackgroundUrl = ref('')
 const useDefaultFallback = ref(false)
 const backgroundLoaded = ref(false)
+const backgroundVersion = ref(0)
+const bgImageRef = ref(null)
+const waterRippleRef = ref(null)
+const authMainRef = ref(null)
+
+let rippleSeed = 0
+const mainRipples = ref([])
+const buttonRipples = ref([])
+
+const isReducedMotion = () =>
+  typeof window !== 'undefined' &&
+  typeof window.matchMedia === 'function' &&
+  window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
+const handleMainRipple = (event) => {
+  if (isReducedMotion()) return
+  const mainEl = authMainRef.value
+  if (!mainEl) return
+  if (event.target?.closest?.('.na-auth-panel-shell')) return
+
+  const rect = mainEl.getBoundingClientRect()
+  const id = ++rippleSeed
+  mainRipples.value.push({
+    id,
+    x: event.clientX - rect.left,
+    y: event.clientY - rect.top
+  })
+  if (mainRipples.value.length > 8) {
+    mainRipples.value.shift()
+  }
+}
+
+const removeMainRipple = (id) => {
+  mainRipples.value = mainRipples.value.filter((item) => item.id !== id)
+}
+
+const handleButtonRipple = (event) => {
+  if (isReducedMotion()) return
+  const btnEl = event.currentTarget
+  if (!btnEl) return
+  const rect = btnEl.getBoundingClientRect()
+  const size = Math.max(rect.width, rect.height) * 1.4
+  const id = ++rippleSeed
+  buttonRipples.value.push({
+    id,
+    x: event.clientX - rect.left,
+    y: event.clientY - rect.top,
+    size
+  })
+  if (buttonRipples.value.length > 6) {
+    buttonRipples.value.shift()
+  }
+  waterRippleRef.value?.triggerDrop(0.86, 0.5, 3.4, 0.34)
+}
+
+const removeButtonRipple = (id) => {
+  buttonRipples.value = buttonRipples.value.filter((item) => item.id !== id)
+}
 
 const activeBackgroundUrl = computed(() => {
   if (loginBackgroundUrl.value) return loginBackgroundUrl.value
@@ -204,6 +304,7 @@ const activeBackgroundUrl = computed(() => {
 
 const handleBackgroundLoad = () => {
   backgroundLoaded.value = true
+  backgroundVersion.value += 1
 }
 
 const handleBackgroundError = () => {
@@ -252,6 +353,12 @@ const loadLoginBackground = async () => {
 onMounted(() => {
   loadLoginBackground()
   brandingStore.loadBranding()
+  nextTick(() => {
+    const imgEl = bgImageRef.value
+    if (imgEl && imgEl.complete && imgEl.naturalWidth > 0 && !backgroundLoaded.value) {
+      handleBackgroundLoad()
+    }
+  })
 })
 
 const captchaRequiredLength = ref(6)
@@ -376,7 +483,7 @@ const checkInit = async () => {
 <style scoped lang="scss">
 .na-auth-page {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(440px, 34vw, 520px);
+  grid-template-columns: minmax(0, 1fr) clamp(500px, 38vw, 640px);
   width: 100%;
   height: 100%;
   overflow: hidden;
@@ -392,15 +499,142 @@ const checkInit = async () => {
   background-color: #0b0d13;
 }
 
+/* 背景图就绪前的品牌底图：深空渐变 + 主题色光晕 + 细网格与轨道线 */
+.na-auth-visual-base {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  background:
+    radial-gradient(120% 90% at 18% 12%, rgb(109 93 251 / 20%), transparent 55%),
+    radial-gradient(110% 80% at 85% 88%, rgb(14 165 233 / 13%), transparent 58%),
+    linear-gradient(158deg, #101427 0%, #0c0f1d 46%, #0a0c16 100%);
+}
+
+.base-glow {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(72px);
+  opacity: 0.5;
+  will-change: transform;
+}
+
+.base-glow--primary {
+  top: -14%;
+  left: -10%;
+  width: 56%;
+  aspect-ratio: 1;
+  background: radial-gradient(circle, color-mix(in srgb, var(--na-primary) 52%, transparent), transparent 68%);
+  animation: auth-base-drift-a 16s ease-in-out infinite alternate;
+}
+
+.base-glow--cyan {
+  right: -16%;
+  bottom: -18%;
+  width: 62%;
+  aspect-ratio: 1;
+  background: radial-gradient(circle, rgb(56 189 248 / 30%), transparent 66%);
+  animation: auth-base-drift-b 20s ease-in-out infinite alternate;
+}
+
+.base-glow--violet {
+  top: 38%;
+  left: 34%;
+  width: 40%;
+  aspect-ratio: 1;
+  background: radial-gradient(circle, rgb(168 85 247 / 22%), transparent 64%);
+  animation: auth-base-drift-a 24s ease-in-out infinite alternate-reverse;
+}
+
+.base-grid {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(rgb(148 163 184 / 7%) 1px, transparent 1px),
+    linear-gradient(90deg, rgb(148 163 184 / 7%) 1px, transparent 1px);
+  background-size: 56px 56px;
+  mask-image: radial-gradient(90% 80% at 50% 42%, #000 30%, transparent 78%);
+  -webkit-mask-image: radial-gradient(90% 80% at 50% 42%, #000 30%, transparent 78%);
+}
+
+.base-orbit {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  border: 1px solid rgb(148 163 184 / 14%);
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+}
+
+.base-orbit--outer {
+  width: min(78%, 720px);
+  aspect-ratio: 1;
+  border-style: dashed;
+  animation: auth-base-spin 90s linear infinite;
+}
+
+.base-orbit--inner {
+  width: min(52%, 470px);
+  aspect-ratio: 1;
+  border-color: color-mix(in srgb, var(--na-primary) 26%, transparent);
+  box-shadow: 0 0 42px -18px color-mix(in srgb, var(--na-primary) 55%, transparent) inset;
+}
+
+.base-orbit--inner::after {
+  content: '';
+  position: absolute;
+  top: -4px;
+  left: 50%;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--na-primary) 82%, #fff);
+  box-shadow: 0 0 14px 2px color-mix(in srgb, var(--na-primary) 65%, transparent);
+}
+
+.base-orbit--inner {
+  animation: auth-base-spin 42s linear infinite reverse;
+}
+
+.base-horizon {
+  position: absolute;
+  inset: auto 0 0;
+  height: 34%;
+  background: linear-gradient(to top, rgb(8 10 18 / 78%), transparent);
+}
+
+@keyframes auth-base-drift-a {
+  from { transform: translate3d(0, 0, 0) scale(1); }
+  to { transform: translate3d(5%, 7%, 0) scale(1.12); }
+}
+
+@keyframes auth-base-drift-b {
+  from { transform: translate3d(0, 0, 0) scale(1.06); }
+  to { transform: translate3d(-6%, -5%, 0) scale(0.94); }
+}
+
+@keyframes auth-base-spin {
+  from { transform: translate(-50%, -50%) rotate(0deg); }
+  to { transform: translate(-50%, -50%) rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .base-glow,
+  .base-orbit {
+    animation: none;
+  }
+}
+
 .na-auth-bg-image {
   position: absolute;
   inset: 0;
+  z-index: 1;
   width: 100%;
   height: 100%;
   object-fit: cover;
   object-position: center;
   opacity: 0;
-  transition: opacity 260ms ease;
+  transition: opacity 420ms ease;
 
   &.is-loaded {
     opacity: 1;
@@ -409,6 +643,7 @@ const checkInit = async () => {
 
 .na-auth-bg-scrim {
   position: absolute;
+  z-index: 2;
   inset: 0;
   background: linear-gradient(rgb(9 9 11 / 10%), rgb(9 9 11 / 24%));
   pointer-events: none;
@@ -416,37 +651,84 @@ const checkInit = async () => {
 
 .na-auth-brand {
   position: absolute;
-  z-index: 2;
-  top: 28px;
-  left: 32px;
-  display: flex;
+  z-index: 3;
+  top: 24px;
+  left: 26px;
+  display: inline-flex;
   align-items: center;
   gap: 10px;
+  padding: 7px 14px 7px 9px;
+  border: 1px solid rgb(255 255 255 / 20%);
+  border-radius: 13px;
+  background: rgb(15 23 42 / 48%);
+  backdrop-filter: blur(12px) saturate(150%);
+  -webkit-backdrop-filter: blur(12px) saturate(150%);
+  box-shadow: 0 8px 24px rgb(15 23 42 / 22%);
   color: #fff;
-  font-size: 16px;
+  font-size: 15px;
   font-weight: 650;
   letter-spacing: -.01em;
-  text-shadow: 0 1px 8px rgb(0 0 0 / 32%);
+  text-shadow: 0 1px 3px rgb(0 0 0 / 35%);
 }
 
 .na-auth-brand-image { width: 32px; height: 32px; border-radius: 8px; object-fit: contain; }
 
 .na-auth-main {
+  position: relative;
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
   width: 100%;
   height: 100%;
   min-width: 0;
-  padding: 40px 36px;
+  padding: 48px 44px;
   border-left: 1px solid var(--na-border);
   background: var(--na-background);
 }
 
+.na-main-ripple-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.na-surface-ripple {
+  position: absolute;
+  width: 176px;
+  height: 176px;
+  border: 1px solid color-mix(in srgb, var(--na-primary) 32%, transparent);
+  border-radius: 999px;
+  box-shadow:
+    0 0 0 8px color-mix(in srgb, var(--na-primary) 7%, transparent),
+    inset 0 0 12px color-mix(in srgb, var(--na-primary) 10%, transparent);
+  opacity: 0;
+  transform: translate(-50%, -50%) scale(0.16);
+  animation: auth-surface-ripple 820ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes auth-surface-ripple {
+  0% {
+    opacity: 0.48;
+    transform: translate(-50%, -50%) scale(0.16);
+  }
+  65% {
+    opacity: 0.2;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(1.12);
+  }
+}
+
 .na-auth-panel-shell {
   position: relative;
-  width: min(100%, 420px);
-  border-radius: 22px;
+  z-index: 1;
+  width: min(100%, 500px);
+  border-radius: 24px;
   isolation: isolate;
 }
 
@@ -565,7 +847,7 @@ const checkInit = async () => {
 .na-auth-panel-inner {
   position: relative;
   z-index: 1;
-  padding: 34px 32px 28px;
+  padding: 44px 42px 38px;
   border-radius: 19.5px;
   background: var(--na-card);
 }
@@ -579,38 +861,93 @@ const checkInit = async () => {
   }
 }
 
-.na-auth-heading { margin-bottom: 28px; text-align: center; }
+.na-auth-heading { margin-bottom: 32px; text-align: center; }
 
 .na-auth-logo {
   display: grid;
   place-items: center;
-  width: 52px;
-  height: 52px;
-  margin: 0 auto 16px;
+  width: 58px;
+  height: 58px;
+  margin: 0 auto 18px;
   border: 1px solid var(--na-border);
-  border-radius: 14px;
+  border-radius: 15px;
   background: var(--na-card);
   box-shadow: var(--na-shadow-sm);
 }
 
-.na-auth-logo > img { width: 36px; height: 36px; object-fit: contain; }
-.na-auth-heading h1 { margin: 0; color: var(--na-foreground); font-size: 23px; font-weight: 680; letter-spacing: -.025em; }
+.na-auth-logo > img { width: 40px; height: 40px; object-fit: contain; }
+.na-auth-heading h1 { margin: 0; color: var(--na-foreground); font-size: 25px; font-weight: 680; letter-spacing: -.025em; }
 .na-auth-heading p { margin: 8px 0 0; color: var(--na-muted-foreground); font-size: 13px; }
-.na-auth-form :deep(.el-form-item) { margin-bottom: 18px; }
-.na-auth-form :deep(.el-form-item__label) { padding-bottom: 7px; }
-.na-auth-form :deep(.el-input__wrapper) { min-height: 44px; }
-.na-captcha-row { display: grid; grid-template-columns: 1fr 128px; gap: 10px; width: 100%; }
+.na-auth-form :deep(.el-form-item) { margin-bottom: 22px; }
+.na-auth-form :deep(.el-form-item__label) { padding-bottom: 8px; font-size: 13.5px; }
+.na-auth-form :deep(.el-input__wrapper) { min-height: 48px; }
+.na-auth-form :deep(.el-input__inner) { font-size: 14px; }
+.na-captcha-row { display: grid; grid-template-columns: 1fr 140px; gap: 12px; width: 100%; }
 .na-captcha {
   overflow: hidden;
-  height: 44px;
+  height: 48px;
   padding: 0;
   border: 1px solid var(--na-input);
   border-radius: var(--na-radius-sm);
   background: var(--na-muted);
 }
 .na-captcha img { width: 100%; height: 100%; object-fit: cover; }
-.na-submit-item { margin-top: 6px; margin-bottom: 0 !important; }
-.na-login-button { width: 100%; min-height: 44px; }
+.na-submit-item { margin-top: 10px; margin-bottom: 0 !important; }
+.na-login-button {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  min-height: 48px;
+  font-size: 15px;
+}
+
+.na-btn-ripple-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.na-btn-ripple {
+  position: absolute;
+  border-radius: 999px;
+  background: radial-gradient(
+    circle,
+    rgb(255 255 255 / 44%) 0%,
+    rgb(255 255 255 / 22%) 46%,
+    rgb(255 255 255 / 0%) 72%
+  );
+  opacity: 0;
+  transform: translate(-50%, -50%) scale(0.08);
+  animation: auth-btn-ripple 680ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.na-btn-label {
+  position: relative;
+  z-index: 1;
+}
+
+@keyframes auth-btn-ripple {
+  0% {
+    opacity: 0.9;
+    transform: translate(-50%, -50%) scale(0.08);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(1.18);
+  }
+}
+
+@media (max-width: 1100px) {
+  .na-auth-page {
+    grid-template-columns: minmax(0, 1fr) clamp(460px, 44vw, 540px);
+  }
+  .na-auth-main { padding: 36px 30px; }
+  .na-auth-panel-inner { padding: 36px 32px 30px; }
+}
 
 @media (max-width: 800px) {
   .na-auth-page {
@@ -641,7 +978,9 @@ const checkInit = async () => {
 @media (prefers-reduced-motion: reduce) {
   .na-auth-panel-aura::before,
   .na-auth-panel::before,
-  .na-auth-panel::after {
+  .na-auth-panel::after,
+  .na-surface-ripple,
+  .na-btn-ripple {
     animation: none !important;
   }
 }
